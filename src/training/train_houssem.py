@@ -19,6 +19,11 @@ Outputs in <checkpoint_dir> (default checkpoints/<config>_houssem):
                                        python evaluate.py --config <cfg> --checkpoint .../houssem_best.pt
   train_summary_houssem.json           steps, time, tokens/s, best val loss / BLEU
 
+Early stopping: training.early_stopping_patience N stops the run after N
+evaluations in a row without the validation loss improving by more than
+training.early_stopping_min_delta (default 0); best_model.npz /
+houssem_best.pt keep the best step. --patience overrides the config, 0 = off.
+
 Batching is by length bucket with a fixed number of rows per bucket (the
 engine compiles per shape): training.batching "tokens" gives ~batch_tokens
 tokens per batch, "sentences" gives batch_size rows. With --gpus 2 each GPU
@@ -58,8 +63,11 @@ def lr_schedule(cfg):
     return lr
 
 
-def resolve_config(config_path, seed=None, max_steps=None, checkpoint_dir=None):
+def resolve_config(config_path, seed=None, max_steps=None, checkpoint_dir=None,
+                   patience=None):
     cfg = load_config(config_path)
+    if patience is not None:
+        cfg["training"]["early_stopping_patience"] = patience
     if seed is not None:
         cfg["seed"] = seed
     if max_steps is not None:
@@ -157,10 +165,16 @@ def worker(ctx, config_path, overrides, resume):
     log_every = lcfg.get("log_every", 100)
     bleu_n = lcfg.get("bleu_sentences", 500)
     m = cfg["model"]
+    patience = t.get("early_stopping_patience") or 0
+    min_delta = t.get("early_stopping_min_delta", 0.0)
+    if patience:
+        log(f"Early stopping: after {patience} evaluations (every {eval_every} steps) "
+            f"without val loss improving by more than {min_delta}")
 
     state = {"step": 0, "epoch": 1, "pos": 0, "best_val_loss": float("inf"),
              "best_val_bleu": None, "best_step": None, "tgt_tokens": 0,
-             "train_seconds": 0.0, "history": []}
+             "train_seconds": 0.0, "train_seconds_to_best": None,
+             "bad_evals": 0, "stopped_early": False, "history": []}
     if resume:
         path = latest_checkpoint(ckpt_dir)
         if path is not None:
@@ -241,16 +255,37 @@ def worker(ctx, config_path, overrides, resume):
             run_loss, run_n, t_mark = 0.0, 0, time.perf_counter()
         if s % eval_every == 0 or s == max_steps:
             state["train_seconds"] += time.perf_counter() - t_mark
+            stop = False
             if main:
                 val_loss, bleu, chrf = evaluate()
                 state["history"].append({"step": s, "val_loss": val_loss, "bleu": bleu})
                 bleu_txt = f" | val BLEU (greedy) {bleu:.2f} chrF {chrf:.1f}" if bleu is not None else ""
                 log(f"step {s:6d} | val loss {val_loss:.4f}{bleu_txt}")
+                improved = val_loss < state["best_val_loss"] - min_delta
                 if val_loss < state["best_val_loss"]:
-                    state.update(best_val_loss=val_loss, best_val_bleu=bleu, best_step=s)
+                    state.update(best_val_loss=val_loss, best_val_bleu=bleu, best_step=s,
+                                 train_seconds_to_best=state["train_seconds"])
                     engine.export(step, ckpt_dir / "best_model.npz",
                                   extra={"step": s, "val_loss": val_loss, "val_bleu": bleu})
                     log(f"  -> best_model.npz (val loss {val_loss:.4f})")
+                state["bad_evals"] = 0 if improved else state["bad_evals"] + 1
+                if patience and state["bad_evals"] >= patience:
+                    stop = True
+                    log(f"Early stop at step {s}: no val loss improvement in "
+                        f"{patience} evaluations (best {state['best_val_loss']:.4f} "
+                        f"at step {state['best_step']})")
+            if ctx:     # every rank stops together (rank 0 decides)
+                from houssem_torch.backends.cuda import driver as drv
+                flag = drv.from_numpy(np.array([1.0 if stop else 0.0], np.float32))
+                ctx.broadcast(flag)
+                stop = bool(flag.numpy()[0])
+            if stop:
+                state["stopped_early"] = True
+                if main:
+                    save()
+                if ctx:
+                    ctx.barrier()
+                break
             t_mark = time.perf_counter()
         if s % save_every == 0 or s == max_steps:
             if main:
@@ -277,13 +312,15 @@ def worker(ctx, config_path, overrides, resume):
         "epochs": state["epoch"], "train_seconds": state["train_seconds"],
         "steps_per_second": state["step"] / max(state["train_seconds"], 1e-9),
         "tgt_tokens_per_second": state["tgt_tokens"] / max(state["train_seconds"], 1e-9),
+        "stopped_early": state["stopped_early"],
+        "train_seconds_to_best": state["train_seconds_to_best"],
         "best_step": state["best_step"], "best_val_loss": state["best_val_loss"],
         "best_val_bleu_greedy_unrestricted": state["best_val_bleu"],
         "buckets": contract["batches"], "history": state["history"],
     }
     (ckpt_dir / "train_summary_houssem.json").write_text(json.dumps(summary, indent=2),
                                                          encoding="utf-8")
-    log(f"Done: {state['step']} steps, {state['train_seconds'] / 60:.1f} min training, "
+    log(f"Done: {state['step']} steps{' (stopped early)' if state['stopped_early'] else ''}, {state['train_seconds'] / 60:.1f} min training, "
         f"best val loss {state['best_val_loss']:.4f} at step {state['best_step']} -> "
         f"{ckpt_dir}")
     return summary
@@ -299,10 +336,14 @@ def main():
     ap.add_argument("--resume", action="store_true",
                     help="continue from the newest houssem_step<N>.npz in the checkpoint dir")
     ap.add_argument("--gpus", type=int, default=1, help="data-parallel GPUs (1 or 2)")
+    ap.add_argument("--patience", type=int, default=None,
+                    help="early stopping: evaluations without improvement (0 = off; "
+                         "default: training.early_stopping_patience)")
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
-    overrides = dict(seed=a.seed, max_steps=a.max_steps, checkpoint_dir=a.checkpoint_dir)
+    overrides = dict(seed=a.seed, max_steps=a.max_steps, checkpoint_dir=a.checkpoint_dir,
+                     patience=a.patience)
     if a.gpus > 1:
         from houssem_torch.backends.cuda import distributed
         distributed.launch(worker, a.config, overrides, a.resume, nprocs=a.gpus)

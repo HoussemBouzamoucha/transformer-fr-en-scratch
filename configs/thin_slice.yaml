@@ -32,6 +32,10 @@ training:
   grad_clip: 1.0
   label_smoothing: 0.1
   fp16: true
+  # train_houssem.py: stop after 4 evaluations (logging.eval_every steps each)
+  # without val loss improvement; best_model / houssem_best.pt keep the best step.
+  # (train.py ignores it and always runs max_steps.)
+  early_stopping_patience: 4
 
 inference:
   restrict_target_vocab: true   # decoder may only emit tokens seen in English
