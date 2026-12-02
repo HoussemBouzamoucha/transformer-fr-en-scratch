@@ -122,9 +122,9 @@ def translate_lines(translator, tokenizer, lines, max_seq_len, batch=64):
     return out
 
 
-def worker(ctx, config_path, overrides, resume):
+def worker(ctx, config_path, overrides, resume, quiet=False):
     """The training loop; one per GPU (ctx None: single GPU)."""
-    from houssem_torch.backends.cuda import distributed, engine
+    from houssem_torch.backends.cuda import engine
     from houssem_torch.backends.cuda.decoder import Translator
     from src.houssem.convert import save_torch_checkpoint
 
@@ -162,7 +162,7 @@ def worker(ctx, config_path, overrides, resume):
     save_every = t.get("save_every_steps") or 1000
     keep_last = t.get("keep_last", 3)
     eval_every = lcfg.get("eval_every_steps") or lcfg.get("eval_every") or 1000
-    log_every = lcfg.get("log_every", 100)
+    log_every = eval_every if quiet else lcfg.get("log_every", 100)
     bleu_n = lcfg.get("bleu_sentences", 500)
     m = cfg["model"]
     patience = t.get("early_stopping_patience") or 0
@@ -205,7 +205,7 @@ def worker(ctx, config_path, overrides, resume):
             hyps = translate_lines(translator, tokenizer, val_src, m["max_seq_len"])
             bleu = sacrebleu.corpus_bleu(hyps, [val_ref]).score
             chrf = sacrebleu.corpus_chrf(hyps, [val_ref]).score
-            for s, h, r in list(zip(val_src, hyps, val_ref))[:2]:
+            for s, h, r in ([] if quiet else list(zip(val_src, hyps, val_ref))[:2]):
                 log(f"    FR  {s}\n    OUT {h}\n    REF {r}")
         return val_loss, bleu, chrf
 
@@ -232,9 +232,11 @@ def worker(ctx, config_path, overrides, resume):
             continue
         group = plan[state["pos"]:state["pos"] + per_step]
         state["pos"] += per_step
-        arrays = [train_b.arrays(b, idx) for b, idx in group]
-        tokens = distributed.target_tokens(arrays, pad)
-        mine = arrays[rank::world]
+        # Only this rank's batches are built; the loss normaliser counts
+        # every rank's target tokens (target length - 1 per pair).
+        tokens = max(sum(int(train_set.lengths[int(i)][1]) - 1
+                         for _, idx in group for i in idx), 1)
+        mine = [train_b.arrays(b, idx) for b, idx in group[rank::world]]
         for i, a in enumerate(mine):
             step.forward_backward(*a, accumulate=i > 0, tokens=tokens)
         state["step"] += 1
@@ -267,7 +269,8 @@ def worker(ctx, config_path, overrides, resume):
                                  train_seconds_to_best=state["train_seconds"])
                     engine.export(step, ckpt_dir / "best_model.npz",
                                   extra={"step": s, "val_loss": val_loss, "val_bleu": bleu})
-                    log(f"  -> best_model.npz (val loss {val_loss:.4f})")
+                    if not quiet:
+                        log(f"  -> best_model.npz (val loss {val_loss:.4f})")
                 state["bad_evals"] = 0 if improved else state["bad_evals"] + 1
                 if patience and state["bad_evals"] >= patience:
                     stop = True
@@ -336,6 +339,8 @@ def main():
     ap.add_argument("--resume", action="store_true",
                     help="continue from the newest houssem_step<N>.npz in the checkpoint dir")
     ap.add_argument("--gpus", type=int, default=1, help="data-parallel GPUs (1 or 2)")
+    ap.add_argument("--quiet", action="store_true",
+                    help="one line per evaluation (no per-step lines or sample translations)")
     ap.add_argument("--patience", type=int, default=None,
                     help="early stopping: evaluations without improvement (0 = off; "
                          "default: training.early_stopping_patience)")
@@ -346,9 +351,9 @@ def main():
                      patience=a.patience)
     if a.gpus > 1:
         from houssem_torch.backends.cuda import distributed
-        distributed.launch(worker, a.config, overrides, a.resume, nprocs=a.gpus)
+        distributed.launch(worker, a.config, overrides, a.resume, a.quiet, nprocs=a.gpus)
     else:
-        worker(None, a.config, overrides, a.resume)
+        worker(None, a.config, overrides, a.resume, a.quiet)
 
 
 if __name__ == "__main__":
