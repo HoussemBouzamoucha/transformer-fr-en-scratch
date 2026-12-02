@@ -90,7 +90,11 @@ class TorchContender:
         self.n = 0
 
     def _tensors(self, batch):
-        return [torch.from_numpy(a.astype(np.int64)).to(self.dev, non_blocking=True)
+        # Drop the all-padding filler rows (the engine needs fixed shapes,
+        # PyTorch does not): our attention masks a row with no real key to
+        # -inf everywhere, which gives NaN.
+        keep = (batch[0] != self.pad).any(axis=1)
+        return [torch.from_numpy(a[keep].astype(np.int64)).to(self.dev, non_blocking=True)
                 for a in batch]
 
     def train(self, batch):
@@ -140,6 +144,11 @@ def main():
     ap.add_argument("--out", default="checkpoints/bench")
     a = ap.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+    # One static graph per batch shape (5 buckets, partial batches, eval).
+    import torch._dynamo
+    torch._dynamo.config.cache_size_limit = 64
+    if hasattr(torch._dynamo.config, "recompile_limit"):
+        torch._dynamo.config.recompile_limit = 64
 
     cfg = resolve_config(a.config)
     tokenizer, _, train_set, val_set = load_data(cfg)
