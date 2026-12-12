@@ -128,11 +128,36 @@ def train(config_path: str, seed: int = None, max_steps: int = None, checkpoint_
     # Train-loss accumulators since the last report; kept on the GPU because
     # .item() every step forces a CPU-GPU sync and stalls the launch queue.
     run = {}
+    # Same quantities per logging.log_every steps, for metrics.jsonl (one GPU sync
+    # per record, not per step).
+    iv = {}
+    record_every = lcfg.get("log_every", 100)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    # metrics.jsonl: one JSON line per logging.log_every steps ("train": interval
+    # ms/step and tokens/s, loss, lr, grad norm, loss scale), per evaluation
+    # ("eval"), per checkpoint save ("save"), plus "start" / "end". Appends on resume.
+    metrics = open(ckpt_dir / "metrics.jsonl", "a", encoding="utf-8")
+    t_wall0 = time.time()
+
+    def record(kind, **fields):
+        if metrics is None:
+            return
+        now = time.time()
+        metrics.write(json.dumps({"kind": kind, "time": round(now, 3),
+                                  "wall_seconds": round(now - t_wall0, 3), **fields}) + "\n")
+        metrics.flush()
 
     def reset_running():
         run["loss"] = torch.zeros((), device=device)
         run["tgt"] = torch.zeros((), device=device)
         run["src"] = torch.zeros((), device=device)
+
+    def reset_interval():
+        iv["loss"] = torch.zeros((), device=device)
+        iv["tgt"] = torch.zeros((), device=device)
+        iv["src"] = torch.zeros((), device=device)
+        iv["grad_norm"] = torch.zeros((), device=device)
 
     def ckpt_payload(epoch, **extra):
         return {
@@ -160,10 +185,13 @@ def train(config_path: str, seed: int = None, max_steps: int = None, checkpoint_
             run["loss"] += loss.detach().float() * n_tokens
             run["tgt"] += n_tokens
             run["src"] += (src != pad_id).sum()
+            iv["loss"] += loss.detach().float() * n_tokens
+            iv["tgt"] += n_tokens
+            iv["src"] += (src != pad_id).sum()
 
         if grad_clip:
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            iv["grad_norm"] = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip).float()
         # Set the LR for this step *before* the update, so step 1 uses the
         # warmup LR instead of Adam's default 1e-3.
         scheduler.step()
@@ -207,7 +235,8 @@ def train(config_path: str, seed: int = None, max_steps: int = None, checkpoint_
             for src_l, hyp, ref in list(zip(val_src, res["hypotheses"], val_ref))[:3]:
                 print(f"    FR  {src_l}\n    OUT {hyp}\n    REF {ref}")
 
-        if val_loss < state["best_val_loss"]:
+        is_best = val_loss < state["best_val_loss"]
+        if is_best:
             state["best_val_loss"] = val_loss
             ckpt_dir.mkdir(parents=True, exist_ok=True)
             train_seconds = t_eval - t_start - state["eval_seconds"]
@@ -220,7 +249,31 @@ def train(config_path: str, seed: int = None, max_steps: int = None, checkpoint_
                              "train_seconds_to_best": train_seconds}
             print(f"  → saved {ckpt_dir / 'best.pt'} (val loss {val_loss:.4f})")
         model.train()
+        record("eval", step=state["step"], epoch=epoch,
+               train_seconds=t_eval - t_start - state["eval_seconds"], val_loss=val_loss,
+               bleu=res["bleu"] if res else None, chrf=res["chrf"] if res else None,
+               best=is_best, eval_seconds=time.time() - t_eval)
         state["eval_seconds"] += time.time() - t_eval
+
+    def record_train(epoch):
+        loss_sum, tgt, src, gnorm = torch.stack(
+            [iv["loss"], iv["tgt"].float(), iv["src"].float(), iv["grad_norm"]]).tolist()  # GPU sync
+        now = time.time()
+        train_now = now - t_start - state["eval_seconds"]
+        d_steps = state["step"] - mark["step"]
+        d_sec = max(train_now - mark["train_seconds"], 1e-9)
+        mark["tgt_tokens"] += tgt
+        record("train", step=state["step"], epoch=epoch, train_seconds=train_now,
+               interval_steps=d_steps, ms_per_step=1000 * d_sec / max(d_steps, 1),
+               tgt_tokens_per_second=tgt / d_sec, src_tokens_per_second=src / d_sec,
+               avg_tgt_tokens_per_second=mark["tgt_tokens"] / max(train_now, 1e-9),
+               tgt_tokens=mark["tgt_tokens"], train_loss=loss_sum / max(tgt, 1),
+               lr=scheduler.get_lr(), grad_norm=gnorm, loss_scale=scaler.get_scale(),
+               gpu_memory_mb=torch.cuda.memory_allocated() / 2 ** 20 if device.type == "cuda" else None,
+               gpu_peak_memory_mb=torch.cuda.max_memory_allocated() / 2 ** 20 if device.type == "cuda" else None)
+        reset_interval()
+        mark.update(step=state["step"], train_seconds=train_now)
+        state["eval_seconds"] += time.time() - now   # writing the record is not training
 
     last_path = ckpt_dir / "last.pt"
 
@@ -243,11 +296,14 @@ def train(config_path: str, seed: int = None, max_steps: int = None, checkpoint_
 
     def after_step(epoch, batches_in_epoch):
         step = state["step"]
+        if record_every and step % record_every == 0:
+            record_train(epoch)
         if save_every and step % save_every == 0:
             t_save = time.time()
             save_step_checkpoint(ckpt_dir, step, ckpt_payload(epoch), keep_last)
             save_last(epoch, batches_in_epoch)
             state["eval_seconds"] += time.time() - t_save
+            record("save", step=step, save_seconds=time.time() - t_save)
         if eval_every and step % eval_every == 0:
             evaluate(epoch)
 
@@ -278,6 +334,13 @@ def train(config_path: str, seed: int = None, max_steps: int = None, checkpoint_
     elif resume:
         print(f"No {last_path} yet: starting from scratch")
 
+    n_params_ = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    record("start", engine="pytorch", gpus=1, step=state["step"], parameters=n_params_,
+           gpu=torch.cuda.get_device_name(0) if device.type == "cuda" else None,
+           torch=torch.__version__, batching=batching, per_batch=per_batch, accum=accum)
+    reset_interval()
+    mark = {"step": state["step"], "train_seconds": time.time() - t_start - state["eval_seconds"],
+            "tgt_tokens": float(tokens_seen["tgt"])}
     epoch = start_epoch
     for epoch in range(start_epoch, 100000):
         if state["step"] >= max_steps:
@@ -334,7 +397,11 @@ def train(config_path: str, seed: int = None, max_steps: int = None, checkpoint_
         "tgt_tokens_per_second": tokens_seen["tgt"] / train_seconds if train_seconds else None,
         "averaged_checkpoint": str(averaged) if averaged else None,
         **state["best"],
+        "eval_seconds": state["eval_seconds"],
+        "peak_memory_mb": torch.cuda.max_memory_allocated() / 2 ** 20 if device.type == "cuda" else None,
     }
+    record("end", **summary)
+    metrics.close()
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     (ckpt_dir / "train_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"Training loop {train_seconds / 60:.1f} min ({summary['steps_per_second'] or 0:.2f} steps/s), "

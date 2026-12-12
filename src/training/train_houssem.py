@@ -18,6 +18,8 @@ Outputs in <checkpoint_dir> (default checkpoints/<config>_houssem):
   houssem_best.pt, houssem_final.pt    the same weights as our PyTorch checkpoints:
                                        python evaluate.py --config <cfg> --checkpoint .../houssem_best.pt
   train_summary_houssem.json           steps, time, tokens/s, best val loss / BLEU
+  metrics.jsonl                        every logging.log_every steps: ms/step, tokens/s,
+                                       loss, lr, grad norm, loss scale; every eval / save
 
 Early stopping: training.early_stopping_patience N stops the run after N
 evaluations in a row without the validation loss improving by more than
@@ -145,7 +147,9 @@ def worker(ctx, config_path, overrides, resume, quiet=False):
         (ckpt_dir / "plan.txt").write_text(str(plan) + "\n", encoding="utf-8")
         log(plan)
 
+    t_build = time.perf_counter()
     step = engine.build(contract, device=rank)
+    build_seconds = time.perf_counter() - t_build
     if ctx:
         step.data_parallel(ctx)
     pad = tokenizer.pad_id
@@ -162,7 +166,8 @@ def worker(ctx, config_path, overrides, resume, quiet=False):
     save_every = t.get("save_every_steps") or 1000
     keep_last = t.get("keep_last", 3)
     eval_every = lcfg.get("eval_every_steps") or lcfg.get("eval_every") or 1000
-    log_every = eval_every if quiet else lcfg.get("log_every", 100)
+    record_every = lcfg.get("log_every", 100)     # metrics.jsonl, quiet or not
+    log_every = eval_every if quiet else record_every
     bleu_n = lcfg.get("bleu_sentences", 500)
     m = cfg["model"]
     patience = t.get("early_stopping_patience") or 0
@@ -175,6 +180,20 @@ def worker(ctx, config_path, overrides, resume, quiet=False):
              "best_val_bleu": None, "best_step": None, "tgt_tokens": 0,
              "train_seconds": 0.0, "train_seconds_to_best": None,
              "bad_evals": 0, "stopped_early": False, "history": []}
+
+    # metrics.jsonl: one JSON line per logging.log_every steps ("train": interval
+    # ms/step and tokens/s, loss, lr, grad norm, loss scale), per evaluation
+    # ("eval"), per checkpoint save ("save"), plus "start" / "end". Appends on resume.
+    metrics = open(ckpt_dir / "metrics.jsonl", "a", encoding="utf-8") if main else None
+    t_wall0 = time.time()
+
+    def record(kind, **fields):
+        if metrics is None:
+            return
+        now = time.time()
+        metrics.write(json.dumps({"kind": kind, "time": round(now, 3),
+                                  "wall_seconds": round(now - t_wall0, 3), **fields}) + "\n")
+        metrics.flush()
     if resume:
         path = latest_checkpoint(ckpt_dir)
         if path is not None:
@@ -184,6 +203,9 @@ def worker(ctx, config_path, overrides, resume, quiet=False):
         else:
             log(f"No checkpoint in {ckpt_dir} yet: starting from scratch")
 
+    record("start", engine="houssem_torch", gpus=world, step=state["step"],
+           parameters=n_params, build_seconds=build_seconds,
+           engine_memory_mb=step.memory_bytes() / 2 ** 20, buckets=contract["batches"])
     val_src = [l.strip() for l in open(Path(data_dir) / "val.fr", encoding="utf-8")][:bleu_n]
     val_ref = [l.strip() for l in open(Path(data_dir) / "val.en", encoding="utf-8")][:bleu_n]
     translator = None
@@ -210,9 +232,11 @@ def worker(ctx, config_path, overrides, resume, quiet=False):
         return val_loss, bleu, chrf
 
     def save():
+        t_save = time.perf_counter()
         extra = {k: state[k] for k in state}
         engine.save(step, ckpt_dir / f"houssem_step{state['step']}.npz", extra=extra,
                     keep_last=keep_last)
+        record("save", step=state["step"], save_seconds=time.perf_counter() - t_save)
 
     plan_cache = {}
 
@@ -223,7 +247,8 @@ def worker(ctx, config_path, overrides, resume, quiet=False):
         return plan_cache[e]
 
     run_loss, run_n, t_mark = 0.0, 0, time.perf_counter()
-    sample = max(1, log_every // 10)          # read the loss every `sample` steps
+    sample = max(1, record_every // 10)       # read the loss every `sample` steps
+    mark = {k: state[k] for k in ("step", "train_seconds", "tgt_tokens")}
     while state["step"] < max_steps:
         plan = epoch_plan(state["epoch"])
         if state["pos"] + per_step > len(plan):
@@ -246,19 +271,32 @@ def worker(ctx, config_path, overrides, resume, quiet=False):
         if s % sample == 0:
             run_loss += step.last_loss()
             run_n += 1
-        if s % log_every == 0:
+        if s % record_every == 0 or s % log_every == 0:
+            st = step.stats()          # reads device scalars: waits for the GPU first
             now = time.perf_counter()
-            st = step.stats()
             state["train_seconds"] += now - t_mark
-            log(f"step {s:6d} | epoch {state['epoch']} | lr {lr_at(s):.6f} | train loss "
-                f"{run_loss / max(run_n, 1):.4f} | grad norm {st['grad_norm']:.3f} | "
-                f"loss scale {st['loss_scale']:.0f} | "
-                f"{state['tgt_tokens'] / max(state['train_seconds'], 1e-9):,.0f} tgt tok/s")
+            d_steps = s - mark["step"]
+            d_sec = max(state["train_seconds"] - mark["train_seconds"], 1e-9)
+            d_tok = state["tgt_tokens"] - mark["tgt_tokens"]
+            train_loss = run_loss / max(run_n, 1)
+            record("train", step=s, epoch=state["epoch"], train_seconds=state["train_seconds"],
+                   interval_steps=d_steps, ms_per_step=1000 * d_sec / max(d_steps, 1),
+                   tgt_tokens_per_second=d_tok / d_sec,
+                   avg_tgt_tokens_per_second=state["tgt_tokens"] / max(state["train_seconds"], 1e-9),
+                   tgt_tokens=state["tgt_tokens"], train_loss=train_loss, lr=lr_at(s),
+                   grad_norm=st["grad_norm"], loss_scale=st["loss_scale"], skipped=st["skipped"])
+            mark.update(step=s, train_seconds=state["train_seconds"], tgt_tokens=state["tgt_tokens"])
+            if s % log_every == 0:
+                log(f"step {s:6d} | epoch {state['epoch']} | lr {lr_at(s):.6f} | train loss "
+                    f"{train_loss:.4f} | grad norm {st['grad_norm']:.3f} | "
+                    f"loss scale {st['loss_scale']:.0f} | {1000 * d_sec / max(d_steps, 1):.1f} ms/step | "
+                    f"{state['tgt_tokens'] / max(state['train_seconds'], 1e-9):,.0f} tgt tok/s")
             run_loss, run_n, t_mark = 0.0, 0, time.perf_counter()
         if s % eval_every == 0 or s == max_steps:
             state["train_seconds"] += time.perf_counter() - t_mark
             stop = False
             if main:
+                t_eval = time.perf_counter()
                 val_loss, bleu, chrf = evaluate()
                 state["history"].append({"step": s, "val_loss": val_loss, "bleu": bleu})
                 bleu_txt = f" | val BLEU (greedy) {bleu:.2f} chrF {chrf:.1f}" if bleu is not None else ""
@@ -272,6 +310,9 @@ def worker(ctx, config_path, overrides, resume, quiet=False):
                     if not quiet:
                         log(f"  -> best_model.npz (val loss {val_loss:.4f})")
                 state["bad_evals"] = 0 if improved else state["bad_evals"] + 1
+                record("eval", step=s, epoch=state["epoch"], train_seconds=state["train_seconds"],
+                       val_loss=val_loss, bleu=bleu, chrf=chrf, best=state["best_step"] == s,
+                       bad_evals=state["bad_evals"], eval_seconds=time.perf_counter() - t_eval)
                 if patience and state["bad_evals"] >= patience:
                     stop = True
                     log(f"Early stop at step {s}: no val loss improvement in "
@@ -320,7 +361,11 @@ def worker(ctx, config_path, overrides, resume, quiet=False):
         "best_step": state["best_step"], "best_val_loss": state["best_val_loss"],
         "best_val_bleu_greedy_unrestricted": state["best_val_bleu"],
         "buckets": contract["batches"], "history": state["history"],
+        "wall_seconds": time.time() - t_wall0, "build_seconds": build_seconds,
+        "engine_memory_mb": step.memory_bytes() / 2 ** 20,
     }
+    record("end", **{k: v for k, v in summary.items() if k not in ("history", "buckets")})
+    metrics.close()
     (ckpt_dir / "train_summary_houssem.json").write_text(json.dumps(summary, indent=2),
                                                          encoding="utf-8")
     log(f"Done: {state['step']} steps{' (stopped early)' if state['stopped_early'] else ''}, {state['train_seconds'] / 60:.1f} min training, "
