@@ -167,10 +167,13 @@ def main():
     batches = [train_b.arrays(b, idx) for b, idx in plan[:need]]
     tokens = [int((b[2] != pad).sum()) for b in batches]
     val_batches = [val_b.arrays(b, idx) for b, idx in val_b.all_batches()]
-    # Warm-up batches: one per bucket shape (compiles every shape).
+    # Warm-up batches: one per shape any contender will see (compiles every shape).
+    # The torch contenders drop a bucket's filler rows, so its last, partial batch
+    # (len(members) % rows real rows, the same every epoch) is a shape of its own:
+    # without warming it up, torch.compile recompiled inside the timed steps.
     warm = {}
     for b, idx in train_b.epoch_plan(10 ** 6):
-        warm.setdefault(b, train_b.arrays(b, idx))
+        warm.setdefault((b, len(idx)), train_b.arrays(b, idx))
     print(f"{a.config}: {need} timed steps per contender on {len(contract['batches'])} "
           f"buckets {contract['batches']}, {sum(tokens):,} target tokens")
 
